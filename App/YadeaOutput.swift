@@ -1,14 +1,17 @@
-﻿import Foundation
+import Foundation
 import CoreImage
 import ImageIO
 
-/// 闆呰开浠〃杈撳嚭锛歍CP 8888 鍙戞帶鍒跺抚锛孶DP 8889 鍙?JPEG 鍒嗙墖銆?/// 浠〃鑷繁鎷夌敾闈紝缂栫爜涓庡彂閫侀兘涓嶈兘闃诲 CarPlay銆?final class YadeaOutput {
+/// 雅迪仪表输出：TCP 8888 发控制帧，UDP 8889 发 JPEG 分片。
+/// 仪表自己拉画面，编码与发送都不能阻塞 CarPlay。
+final class YadeaOutput {
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
     var onKeyframeRequest: (() -> Void)?
     private var session: YadeaOutputSession?
 
-    // 鍙湪 NativeReceiver.queue 涓婅皟鐢ㄣ€?    func start(localAddress: String, targetAddress: String) {
+    // 只在 NativeReceiver.queue 上调用。
+    func start(localAddress: String, targetAddress: String) {
         stop()
         let run = YadeaOutputSession(localAddress: localAddress, targetAddress: targetAddress)
         session = run
@@ -60,7 +63,8 @@ final class YadeaOutputSession: @unchecked Sendable {
     private var canvas = (width: 800, height: 480)
     private var loggedInbound = 0
 
-    // 鍚庡彴閿佸睆涔熻杞爜锛岀敤 CPU 娓叉煋閬垮厤 GPU 涓婁笅鏂囦笉鍙敤銆?    private let context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: true])
+    // 后台锁屏也要转码，用 CPU 渲染避免 GPU 上下文不可用。
+    private let context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: true])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     init(localAddress: String, targetAddress: String) {
@@ -72,23 +76,23 @@ final class YadeaOutputSession: @unchecked Sendable {
     private var isActive: Bool { condition.lock(); defer { condition.unlock() }; return !closed && !failed }
 
     func start() {
-        onState?(CWL("姝ｅ湪杩炴帴闆呰开浠〃鈥?))
+        onState?(CWL("正在连接雅迪仪表…"))
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 let socket = try TailingSocket.create()
                 control = socket
                 try socket.connect(localIP: localAddress, remoteIP: targetAddress, port: YadeaProtocol.controlPort)
                 guard !isClosed else { return }
-                onLog?(CWL("闆呰开鎺у埗閫氶亾宸茶繛鎺?{1}:{2}", [targetAddress, String(YadeaProtocol.controlPort)]))
+                onLog?(CWL("雅迪控制通道已连接 {1}:{2}", [targetAddress, String(YadeaProtocol.controlPort)]))
                 try socket.write(YadeaProtocol.frame(.hello))
-                onState?(CWL("浠〃宸茶繛鎺ワ紝绛夊緟鐢婚潰淇℃伅銆?))
+                onState?(CWL("仪表已连接，等待画面信息。"))
                 receive(on: socket)
                 openVideo()
                 guard !isClosed else { return }
                 runSendLoop(on: socket)
             } catch {
                 guard !isClosed else { return }
-                let message = CWL("闆呰开杩炴帴澶辫触锛歿1}", [String(describing: error.localizedDescription)])
+                let message = CWL("雅迪连接失败：{1}", [String(describing: error.localizedDescription)])
                 onLog?(message)
                 onState?(message)
                 condition.lock(); failed = true; condition.unlock()
@@ -102,13 +106,14 @@ final class YadeaOutputSession: @unchecked Sendable {
             let socket = try NinebotUDPSocket(localIP: localAddress, localPort: 0,
                                               remoteIP: targetAddress, remotePort: YadeaProtocol.videoPort)
             video = socket
-            onLog?(CWL("闆呰开鍥惧儚閫氶亾宸插缓绔?UDP {1}:{2}", [targetAddress, String(YadeaProtocol.videoPort)]))
+            onLog?(CWL("雅迪图像通道已建立 UDP {1}:{2}", [targetAddress, String(YadeaProtocol.videoPort)]))
         } catch {
-            onLog?(CWL("闆呰开鍥惧儚閫氶亾澶辫触锛歿1}", [String(describing: error.localizedDescription)]))
+            onLog?(CWL("雅迪图像通道失败：{1}", [String(describing: error.localizedDescription)]))
         }
     }
 
-    /// 鎺у埗閫氶亾鍙锛氫华琛ㄤ細鍥?screenInfo / status / heartbeat 绛夊抚銆?    private func receive(on socket: TailingSocket) {
+    /// 控制通道只读：仪表会回 screenInfo / status / heartbeat 等帧。
+    private func receive(on socket: TailingSocket) {
         receiveQueue.async { [self] in
             var buffer = Data()
             while !isClosed {
@@ -121,7 +126,7 @@ final class YadeaOutputSession: @unchecked Sendable {
                     }
                 } catch {
                     guard !isClosed else { return }
-                    onLog?(CWL("闆呰开鎺у埗閫氶亾鏂紑锛歿1}", [String(describing: error.localizedDescription)]))
+                    onLog?(CWL("雅迪控制通道断开：{1}", [String(describing: error.localizedDescription)]))
                     condition.lock(); failed = true; condition.unlock()
                     return
                 }
@@ -132,14 +137,14 @@ final class YadeaOutputSession: @unchecked Sendable {
     private func handle(_ message: YadeaProtocol.Message) {
         if loggedInbound < 12 {
             loggedInbound += 1
-            onLog?(CWL("闆呰开浠〃娑堟伅 0x{1}锛寋2} 瀛楄妭锛歿3}",
+            onLog?(CWL("雅迪仪表消息 0x{1}，{2} 字节：{3}",
                 [String(format: "%02x", Int(message.command)), String(message.payload.count),
                  YadeaProtocol.hex(message.payload)]))
         }
         if let size = YadeaProtocol.screenSize(from: message), size != canvas {
             canvas = size
-            onLog?(CWL("闆呰开浠〃涓婃姤灞忓箷 {1}脳{2}", [String(size.width), String(size.height)]))
-            onState?(CWL("闆呰开浠〃鎶ュ憡 {1}脳{2}", [String(size.width), String(size.height)]))
+            onLog?(CWL("雅迪仪表上报屏幕 {1}×{2}", [String(size.width), String(size.height)]))
+            onState?(CWL("雅迪仪表报告 {1}×{2}", [String(size.width), String(size.height)]))
         }
     }
 
@@ -168,7 +173,7 @@ final class YadeaOutputSession: @unchecked Sendable {
                     try video?.send(packet)
                 }
             } catch {
-                onLog?(CWL("闆呰开鍙戦€佸け璐ワ細{1}", [String(describing: error.localizedDescription)]))
+                onLog?(CWL("雅迪发送失败：{1}", [String(describing: error.localizedDescription)]))
                 return
             }
         }
@@ -203,7 +208,7 @@ final class YadeaOutputSession: @unchecked Sendable {
                 if recovery {
                     guard keyframe, mayRecover else { return }
                     decoder?.invalidate(); decoder = nil; waitingForKeyframe = true
-                    onLog?(CWL("闆呰开瑙ｇ爜浼氳瘽澶辨晥锛屾鍦ㄤ粠鍏抽敭甯ч噸寤?))
+                    onLog?(CWL("雅迪解码会话失效，正在从关键帧重建"))
                 }
                 let units = try AnnexB.units(in: data)
                 var changed = false
@@ -242,7 +247,7 @@ final class YadeaOutputSession: @unchecked Sendable {
         let report = now - lastDecoderErrorAt >= 5
         if report { lastDecoderErrorAt = now }
         condition.unlock()
-        if report { onLog?(CWL("闆呰开 H.264 瑙ｇ爜澶辫触锛歿1}", [String(describing: error.localizedDescription)])) }
+        if report { onLog?(CWL("雅迪 H.264 解码失败：{1}", [String(describing: error.localizedDescription)])) }
         onKeyframeRequest?()
     }
 
@@ -276,7 +281,7 @@ final class YadeaOutputSession: @unchecked Sendable {
                     }
                     condition.unlock()
                 } catch {
-                    onLog?(CWL("闆呰开璺宠繃鏃犳硶缂栫爜鐨勭敾闈細{1}", [String(describing: error.localizedDescription)]))
+                    onLog?(CWL("雅迪跳过无法编码的画面：{1}", [String(describing: error.localizedDescription)]))
                 }
             }
         }
