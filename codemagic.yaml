@@ -1,0 +1,25 @@
+workflows:
+  ios-unsigned:
+    name: CarWithin Yadea unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Build
+        script: |
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit -configuration Release             -sdk iphoneos -destination generic/platform=iOS -derivedDataPath build             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="             DEVELOPMENT_TEAM=" build 2>&1 | tail -n 200
+      - name: Package IPA
+        script: |
+          set -e
+          APP=build/Build/Products/Release-iphoneos/TDSCarKit.app
+          test -d "
+          rm -rf Payload CarWithin-yadea-unsigned.ipa
+          mkdir -p Payload
+          cp -R " Payload/
+          zip -qry CarWithin-yadea-unsigned.ipa Payload
+          ls -lh CarWithin-yadea-unsigned.ipa
+    artifacts:
+      - CarWithin-yadea-unsigned.ipa
